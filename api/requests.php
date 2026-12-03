@@ -1,106 +1,129 @@
 <?php
 
 declare(strict_types=1);
-require_once __DIR__ . '/helpers.php';
-require_once __DIR__ . '/../db.php';
 
-$method = $_SERVER['REQUEST_METHOD'];
+require_once __DIR__ . '/helpers.php';
+
+$pdo = db();
+$method = request_method();
+
+const DB_STATUS_TO_CLIENT = ['waiting' => 'pending', 'accepted' => 'confirmed', 'rejected' => 'rejected'];
 
 // GET: لیست درخواست‌ها (کاربر عادی فقط درخواست‌های خودش را می‌بیند)
 if ($method === 'GET') {
     $me = require_auth($pdo);
 
-    $sql = "SELECT r.id, r.locid, r.userid, r.date, r.description, r.status, r.created_at,
-                   u.name AS user_name, u.color AS user_color, u.username AS user_username,
+    $sql = 'SELECT r.id, r.locid, r.userid, r.date, r.description, r.status, r.created_at,
+                   u.name AS user_name, u.color AS user_color,
                    l.name AS loc_name
             FROM requests r
             JOIN users u ON u.id = r.userid
-            JOIN locations l ON l.id = r.locid";
+            JOIN locations l ON l.id = r.locid';
 
     $params = [];
     if ($me['role'] !== 'admin') {
-        $sql .= " WHERE r.userid = :uid";
+        $sql .= ' WHERE r.userid = :uid';
         $params[':uid'] = $me['id'];
     }
-    $sql .= " ORDER BY r.date ASC";
+    $sql .= ' ORDER BY r.date ASC';
 
     $stmt = $pdo->prepare($sql);
     $stmt->execute($params);
     $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
     $requests = array_map(static function (array $r): array {
-        $statusMap = ['waiting' => 'pending', 'accepted' => 'confirmed', 'rejected' => 'rejected'];
         return [
-            'id' => (string) $r['id'],
-            'userId' => (string) $r['userid'],
-            'userName' => $r['user_name'],
-            'userColor' => $r['user_color'] ?: '#64748b',
-            'locationId' => (string) $r['locid'],
+            'id'           => (string) $r['id'],
+            'userId'       => (string) $r['userid'],
+            'userName'     => $r['user_name'],
+            'userColor'    => normalize_color((string) $r['user_color']),
+            'locationId'   => (string) $r['locid'],
             'locationName' => $r['loc_name'],
-            'date' => $r['date'],
-            'note' => (string) $r['description'],
-            'status' => $statusMap[$r['status']] ?? 'pending',
-            'createdAt' => $r['created_at'],
+            'date'         => $r['date'],
+            'note'         => (string) $r['description'],
+            'status'       => DB_STATUS_TO_CLIENT[$r['status']] ?? 'pending',
+            'createdAt'    => $r['created_at'],
         ];
     }, $rows);
 
     json_response(['requests' => $requests]);
 }
 
-// POST: ثبت / تأیید / رد درخواست
+// POST: ثبت / تأیید / رد / حذف درخواست
 if ($method === 'POST') {
     $me = require_auth($pdo);
 
     $data = json_input();
-    $action = $data['action'] ?? 'create';
+    $action = (string) ($data['action'] ?? 'create');
 
     if ($action === 'create') {
         $locid = (int) ($data['locationId'] ?? 0);
         $userid = (int) ($data['userId'] ?? 0);
-        $date = (string) ($data['date'] ?? '');
         $note = trim((string) ($data['note'] ?? ''));
 
-        if ($locid <= 0 || $userid <= 0 || $date === '') {
+        if (!valid_text($note, 2000, false)) {
             json_response(['error' => 'invalid_input'], 400);
         }
 
         // کاربر عادی فقط برای خودش می‌تواند رزرو ثبت کند
-        if ($me['role'] !== 'admin' && $userid !== (int) $me['id']) {
-            json_response(['error' => 'forbidden'], 403);
+        if ($me['role'] !== 'admin') {
+            $userid = (int) $me['id'];
         }
 
-        $dt = DateTime::createFromFormat('Y-m-d H:i:s', $date);
-        if (!$dt) {
-            $dt = DateTime::createFromFormat('Y-m-d\TH:i:s', $date);
-        }
-        if (!$dt) {
-            json_response(['error' => 'invalid_date'], 400);
-        }
-        $date = $dt->format('Y-m-d H:i:s');
-
-        // بررسی تکراری نبودن بازه (رزرو در انتظار یا تأییدشده برای همان فضا و زمان)
-        $dup = $pdo->prepare(
-            "SELECT id FROM requests
-             WHERE locid = :locid AND date = :date AND status IN ('waiting', 'accepted')"
-        );
-        $dup->execute([':locid' => $locid, ':date' => $date]);
-        if ($dup->fetch()) {
-            json_response(['error' => 'slot_taken'], 409);
+        $date = parse_slot_date($data['date'] ?? '');
+        if ($locid <= 0 || $userid <= 0 || $date === null) {
+            json_response(['error' => 'invalid_input'], 400);
         }
 
-        $stmt = $pdo->prepare(
-            "INSERT INTO requests (locid, userid, date, description, status)
-             VALUES (:locid, :userid, :d, :note, 'waiting')"
-        );
-        $stmt->execute([':locid' => $locid, ':userid' => $userid, ':d' => $date, ':note' => $note]);
+        $pdo->beginTransaction();
+        try {
+            $loc = $pdo->prepare('SELECT id FROM locations WHERE id = :id FOR UPDATE');
+            $loc->execute([':id' => $locid]);
+            if (!$loc->fetch()) {
+                $pdo->rollBack();
+                json_response(['error' => 'location_not_found'], 404);
+            }
 
-        // نوتیفیکیشن برای مدیرها
-        $userStmt = $pdo->prepare("SELECT name FROM users WHERE id = :id");
-        $userStmt->execute([':id' => $userid]);
-        $userName = $userStmt->fetchColumn() ?: 'کاربر';
-        add_notification($pdo, 'admin', 'All', $userName . ' یک رزرو جدید ثبت کرد');
+            $usr = $pdo->prepare("SELECT id FROM users WHERE id = :id AND status = 'enabled'");
+            $usr->execute([':id' => $userid]);
+            if (!$usr->fetch()) {
+                $pdo->rollBack();
+                json_response(['error' => 'user_not_found'], 404);
+            }
 
-        json_response(['ok' => true, 'id' => (string) $pdo->lastInsertId()]);
+            // بررسی تکراری نبودن بازه (رزرو در انتظار یا تأییدشده برای همان فضا و زمان)
+            $dup = $pdo->prepare(
+                "SELECT id FROM requests
+                 WHERE locid = :locid AND date = :date AND status IN ('waiting', 'accepted')
+                 FOR UPDATE"
+            );
+            $dup->execute([':locid' => $locid, ':date' => $date]);
+            if ($dup->fetch()) {
+                $pdo->rollBack();
+                json_response(['error' => 'slot_taken'], 409);
+            }
+
+            $stmt = $pdo->prepare(
+                "INSERT INTO requests (locid, userid, date, description, status)
+                 VALUES (:locid, :userid, :d, :note, 'waiting')"
+            );
+            $stmt->execute([':locid' => $locid, ':userid' => $userid, ':d' => $date, ':note' => $note]);
+            $newId = (string) $pdo->lastInsertId();
+
+            $nameStmt = $pdo->prepare('SELECT name FROM users WHERE id = :id');
+            $nameStmt->execute([':id' => $userid]);
+            $userName = (string) ($nameStmt->fetchColumn() ?: 'کاربر');
+            add_notification($pdo, 'admin', 'All', $userName . ' یک رزرو جدید ثبت کرد');
+
+            $pdo->commit();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+
+        json_response(['ok' => true, 'id' => $newId], 201);
     }
 
     if ($action === 'accept' || $action === 'reject') {
@@ -115,29 +138,52 @@ if ($method === 'POST') {
 
         $status = $action === 'accept' ? 'accepted' : 'rejected';
 
-        $stmt = $pdo->prepare("UPDATE requests SET status = :s WHERE id = :id");
-        $stmt->execute([':s' => $status, ':id' => $id]);
-
-        if ($stmt->rowCount() === 0) {
-            $exists = $pdo->prepare(
-                "SELECT id FROM requests WHERE id = :id AND status != :s"
+        $pdo->beginTransaction();
+        try {
+            $info = $pdo->prepare(
+                'SELECT r.id, r.userid, r.locid, r.date, r.status
+                 FROM requests r WHERE r.id = :id FOR UPDATE'
             );
-            $exists->execute([':id' => $id, ':s' => $status]);
-            if (!$exists->fetch()) {
+            $info->execute([':id' => $id]);
+            $req = $info->fetch(PDO::FETCH_ASSOC);
+
+            if (!$req) {
+                $pdo->rollBack();
                 json_response(['error' => 'not_found'], 404);
             }
-        }
 
-        // نوتیفیکیشن برای کاربرِ صاحب درخواست
-        $info = $pdo->prepare(
-            "SELECT r.userid, u.name FROM requests r JOIN users u ON u.id = r.userid WHERE r.id = :id"
-        );
-        $info->execute([':id' => $id]);
-        $req = $info->fetch(PDO::FETCH_ASSOC);
-        if ($req) {
-            $title = ($status === 'accepted' ? 'رزرو ' : 'رزرو ') . $req['name'] .
-                     ($status === 'accepted' ? ' تأیید شد' : ' رد شد');
-            add_notification($pdo, 'users', (string) $req['userid'], $title);
+            // تأیید، اگر بازه توسط رزرو تأییدشده دیگری گرفته شده باشد مجاز نیست
+            if ($status === 'accepted' && $req['status'] !== 'accepted') {
+                $clash = $pdo->prepare(
+                    "SELECT id FROM requests
+                     WHERE locid = :locid AND date = :date AND status = 'accepted' AND id != :id"
+                );
+                $clash->execute([':locid' => $req['locid'], ':date' => $req['date'], ':id' => $id]);
+                if ($clash->fetch()) {
+                    $pdo->rollBack();
+                    json_response(['error' => 'slot_taken'], 409);
+                }
+            }
+
+            $pdo->prepare('UPDATE requests SET status = :s WHERE id = :id')
+                ->execute([':s' => $status, ':id' => $id]);
+
+            $nameStmt = $pdo->prepare('SELECT name FROM users WHERE id = :id');
+            $nameStmt->execute([':id' => $req['userid']]);
+            $userName = (string) ($nameStmt->fetchColumn() ?: 'کاربر');
+            add_notification(
+                $pdo,
+                'users',
+                (string) $req['userid'],
+                'رزرو ' . $userName . ($status === 'accepted' ? ' تأیید شد' : ' رد شد')
+            );
+
+            $pdo->commit();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
         }
 
         json_response(['ok' => true]);
@@ -150,14 +196,18 @@ if ($method === 'POST') {
         }
 
         if ($me['role'] === 'admin') {
-            $stmt = $pdo->prepare("DELETE FROM requests WHERE id = :id");
+            $stmt = $pdo->prepare('DELETE FROM requests WHERE id = :id');
             $stmt->execute([':id' => $id]);
-            json_response(['ok' => true]);
+        } else {
+            // کاربر عادی فقط درخواست خودش
+            $stmt = $pdo->prepare('DELETE FROM requests WHERE id = :id AND userid = :uid');
+            $stmt->execute([':id' => $id, ':uid' => $me['id']]);
         }
 
-        // کاربر عادی فقط درخواست خودش
-        $stmt = $pdo->prepare("DELETE FROM requests WHERE id = :id AND userid = :uid");
-        $stmt->execute([':id' => $id, ':uid' => $me['id']]);
+        if ($stmt->rowCount() === 0) {
+            json_response(['error' => 'not_found'], 404);
+        }
+
         json_response(['ok' => true]);
     }
 
@@ -165,3 +215,26 @@ if ($method === 'POST') {
 }
 
 json_response(['error' => 'method_not_allowed'], 405);
+
+/**
+ * ورودی تاریخ را فقط در قالب‌های مجازِ بازه‌ی رزرو می‌پذیرد
+ * و به 'Y-m-d H:i:s' تبدیل می‌کند. در غیر این صورت null برمی‌گرداند.
+ */
+function parse_slot_date($value): ?string
+{
+    if (!is_string($value)) {
+        return null;
+    }
+    $value = trim($value);
+    $normalized = str_replace('T', ' ', $value);
+
+    $dt = DateTime::createFromFormat('Y-m-d H:i:s', $normalized);
+    if (!$dt || $dt->format('Y-m-d H:i:s') !== $normalized) {
+        return null;
+    }
+    // ساعت باید یکی از شروع‌بازه‌های مجاز باشد
+    if (!in_array((int) $dt->format('G'), [8, 10, 13, 15, 17, 19], true)) {
+        return null;
+    }
+    return $dt->format('Y-m-d H:i:s');
+}

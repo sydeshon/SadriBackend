@@ -1,27 +1,28 @@
 <?php
 
 declare(strict_types=1);
+
 require_once __DIR__ . '/helpers.php';
-require_once __DIR__ . '/../db.php';
 
-$me = require_auth($pdo);
+$pdo = db();
+require_admin($pdo);
 
-if ($me['role'] !== 'admin') {
-    json_response(['error' => 'forbidden'], 403);
-}
-
-$allreserves = (int) $pdo->query("SELECT COUNT(*) FROM requests")->fetchColumn();
-$pendingrequests = (int) $pdo->query("SELECT COUNT(*) FROM requests WHERE status = 'waiting'")->fetchColumn();
-$accpetedreserves = (int) $pdo->query("SELECT COUNT(*) FROM requests WHERE status = 'accepted'")->fetchColumn();
-$activeusers = (int) $pdo->query("SELECT COUNT(*) FROM users WHERE status = 'enabled'")->fetchColumn();
-$locations = (int) $pdo->query("SELECT COUNT(*) FROM locations")->fetchColumn();
-$usercount = (int) $pdo->query("SELECT COUNT(*) FROM users")->fetchColumn();
+// یک پرس‌وجو به‌جای شش پرس‌وجوی جداگانه
+$stats = $pdo->query(
+    "SELECT
+        (SELECT COUNT(*) FROM requests)                                AS total_reservations,
+        (SELECT COUNT(*) FROM requests WHERE status = 'waiting')       AS pending_requests,
+        (SELECT COUNT(*) FROM requests WHERE status = 'accepted')      AS accepted_reserves,
+        (SELECT COUNT(*) FROM users WHERE status = 'enabled')          AS active_users,
+        (SELECT COUNT(*) FROM users)                                   AS users,
+        (SELECT COUNT(*) FROM locations)                               AS locations"
+)->fetch(PDO::FETCH_ASSOC);
 
 json_response([
-    'allreserves' => $allreserves,
-    'pendingrequests' => $pendingrequests,
-    'activeusers' => $activeusers,
-    'locations' => $locations,
-    'accpetedreserves' => $accpetedreserves,
-    'usercount' => $usercount,
+    'totalReservations' => (int) $stats['total_reservations'],
+    'pendingRequests'   => (int) $stats['pending_requests'],
+    'acceptedReserves'  => (int) $stats['accepted_reserves'],
+    'activeUsers'       => (int) $stats['active_users'],
+    'users'             => (int) $stats['users'],
+    'locations'         => (int) $stats['locations'],
 ]);
