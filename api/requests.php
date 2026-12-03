@@ -91,16 +91,29 @@ if ($method === 'POST') {
                 json_response(['error' => 'user_not_found'], 404);
             }
 
-            // بررسی تکراری نبودن بازه (رزرو در انتظار یا تأییدشده برای همان فضا و زمان)
-            $dup = $pdo->prepare(
+            // فقط رزرو «تأییدشده» بازه را قفل می‌کند.
+            // رزروی که هنوز مدیر ندیده (waiting) مانع ثبت درخواست دیگران نیست
+            // و مدیر بین درخواست‌های همان بازه یکی را تأیید می‌کند.
+            $locked = $pdo->prepare(
                 "SELECT id FROM requests
-                 WHERE locid = :locid AND date = :date AND status IN ('waiting', 'accepted')
+                 WHERE locid = :locid AND date = :date AND status = 'accepted'
                  FOR UPDATE"
             );
-            $dup->execute([':locid' => $locid, ':date' => $date]);
-            if ($dup->fetch()) {
+            $locked->execute([':locid' => $locid, ':date' => $date]);
+            if ($locked->fetch()) {
                 $pdo->rollBack();
                 json_response(['error' => 'slot_taken'], 409);
+            }
+
+            // کاربر نباید چند درخواست روی یک بازه ثبت کند
+            $own = $pdo->prepare(
+                "SELECT id FROM requests
+                 WHERE locid = :locid AND date = :date AND userid = :userid AND status = 'waiting'"
+            );
+            $own->execute([':locid' => $locid, ':date' => $date, ':userid' => $userid]);
+            if ($own->fetch()) {
+                $pdo->rollBack();
+                json_response(['error' => 'already_requested'], 409);
             }
 
             $stmt = $pdo->prepare(
@@ -168,6 +181,28 @@ if ($method === 'POST') {
             $pdo->prepare('UPDATE requests SET status = :s WHERE id = :id')
                 ->execute([':s' => $status, ':id' => $id]);
 
+            // با تأیید یک درخواست، سایر درخواست‌های در انتظارِ همان بازه رد می‌شوند
+            // (آن‌ها دیگر هیچ‌وقت قابل تأیید نیستند و نباید در لیست بمانند)
+            $losers = [];
+            if ($status === 'accepted') {
+                $others = $pdo->prepare(
+                    "SELECT requests.id, requests.userid, users.name
+                     FROM requests
+                     JOIN users ON users.id = requests.userid
+                     WHERE requests.locid = :locid AND requests.date = :date
+                       AND requests.status = 'waiting' AND requests.id != :id"
+                );
+                $others->execute([':locid' => $req['locid'], ':date' => $req['date'], ':id' => $id]);
+                $losers = $others->fetchAll(PDO::FETCH_ASSOC);
+
+                if ($losers) {
+                    $pdo->prepare(
+                        "UPDATE requests SET status = 'rejected'
+                         WHERE locid = :locid AND date = :date
+                           AND status = 'waiting' AND id != :id"
+                    )->execute([':locid' => $req['locid'], ':date' => $req['date'], ':id' => $id]);
+                }
+            }
             $nameStmt = $pdo->prepare('SELECT name FROM users WHERE id = :id');
             $nameStmt->execute([':id' => $req['userid']]);
             $userName = (string) ($nameStmt->fetchColumn() ?: 'کاربر');
@@ -177,6 +212,15 @@ if ($method === 'POST') {
                 (string) $req['userid'],
                 'رزرو ' . $userName . ($status === 'accepted' ? ' تأیید شد' : ' رد شد')
             );
+
+            foreach ($losers as $loser) {
+                add_notification(
+                    $pdo,
+                    'users',
+                    (string) $loser['userid'],
+                    'رزرو ' . $loser['name'] . ' رد شد (بازه توسط رزرو دیگری تأیید شد)'
+                );
+            }
 
             $pdo->commit();
         } catch (Throwable $e) {
